@@ -1,0 +1,139 @@
+name: runtime-evidence-dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Unique request id for run tracking"
+        required: true
+        type: string
+      source_repo:
+        description: "private source repo, format owner/repo"
+        required: true
+        type: string
+      source_ref:
+        description: "private source ref (branch/tag/commit)"
+        required: true
+        type: string
+      artifact_name:
+        description: "artifact name"
+        required: true
+        type: string
+        default: runtime-evidence
+      runtime_mode:
+        description: "headless or xvfb"
+        required: true
+        type: string
+        default: xvfb
+      godot_version:
+        description: "godot version used by source script"
+        required: true
+        type: string
+        default: 4.6.1-stable
+      assets_manifest_url:
+        description: "optional assets manifest URL"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+run-name: runtime-evidence-${{ inputs.request_id }}
+
+jobs:
+  runtime-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Prepare SSH for private source clone
+        shell: bash
+        env:
+          SOURCE_REPO_SSH_KEY: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SOURCE_REPO_SSH_KEY}" ]]; then
+            echo "SOURCE_REPO_SSH_KEY is empty" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${SOURCE_REPO_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Clone private source repo at exact ref
+        id: clone_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="$RUNNER_TEMP/source_repo"
+          rm -rf "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR"
+
+          git init "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" remote add origin "git@github.com:${{ inputs.source_repo }}.git"
+          git -C "$SOURCE_DIR" fetch --depth 1 origin "${{ inputs.source_ref }}"
+          git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
+
+          SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          echo "source_dir=$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Run source build entrypoint
+        id: build_runtime_evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="${{ steps.clone_source.outputs.source_dir }}"
+          OUTPUT_DIR="$RUNNER_TEMP/runtime_evidence_out"
+          mkdir -p "$OUTPUT_DIR"
+
+          BUILD_SCRIPT="$SOURCE_DIR/tool/ci/build_runtime_evidence.sh"
+          if [[ ! -x "$BUILD_SCRIPT" ]]; then
+            echo "missing executable script: $BUILD_SCRIPT" >&2
+            exit 1
+          fi
+
+          CMD=(
+            "$BUILD_SCRIPT"
+            --output-dir "$OUTPUT_DIR"
+            --runtime-mode "${{ inputs.runtime_mode }}"
+            --godot-version "${{ inputs.godot_version }}"
+          )
+          if [[ -n "${{ inputs.assets_manifest_url }}" ]]; then
+            CMD+=(--assets-manifest "${{ inputs.assets_manifest_url }}")
+          fi
+
+          "${CMD[@]}"
+
+          cat > "$OUTPUT_DIR/workflow_meta.json" <<JSON
+          {
+            "request_id": "${{ inputs.request_id }}",
+            "source_repo": "${{ inputs.source_repo }}",
+            "source_ref": "${{ inputs.source_ref }}",
+            "source_commit": "${{ steps.clone_source.outputs.source_commit }}",
+            "runtime_mode": "${{ inputs.runtime_mode }}",
+            "godot_version": "${{ inputs.godot_version }}"
+          }
+          JSON
+
+          echo "output_dir=$OUTPUT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Upload runtime evidence artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ steps.build_runtime_evidence.outputs.output_dir }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Cleanup temporary source clone and SSH key
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/source_repo"
+          rm -f ~/.ssh/id_ed25519
